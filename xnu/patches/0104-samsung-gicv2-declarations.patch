@@ -1,0 +1,14 @@
+diff --git a/osfmk/arm64/sleh.c b/osfmk/arm64/sleh.c
+--- a/osfmk/arm64/sleh.c
++++ b/osfmk/arm64/sleh.c
+@@ -1861,6 +1861,10 @@
+ 	 * sweet: TrustZone owns GIC Group 0, so the timer and IPIs that other
+ 	 * ARM64 targets take as FIQs arrive here as Group 1 IRQs.
+ 	 */
++	extern uint32_t sweet_irq_ack(void);
++extern uint32_t sweet_irq_id(uint32_t iar);
++extern void sweet_irq_eoi(uint32_t iar);
++
+ 	uint32_t iar = sweet_irq_ack();
+ 	uint32_t intid = sweet_irq_id(iar);
+ 

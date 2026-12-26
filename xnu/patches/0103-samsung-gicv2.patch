@@ -1,0 +1,211 @@
+diff --git a/pexpert/arm/pe_fiq.c b/pexpert/arm/pe_fiq.c
+--- a/pexpert/arm/pe_fiq.c
++++ b/pexpert/arm/pe_fiq.c
+@@ -25,6 +25,81 @@
+ static vm_offset_t gicd_base;
+ static vm_offset_t gicr_base;
+ static vm_offset_t gicr_size;
++
++#if defined(SWEET)
++static vm_offset_t sweet_gicc_base;
++
++uint32_t
++sweet_irq_ack(void)
++{
++    if (sweet_gicc_base) {
++        return *(volatile uint32_t *)(sweet_gicc_base + 0x0c);
++    }
++    return (uint32_t)__builtin_arm_rsr64("ICC_IAR1_EL1");
++}
++
++uint32_t
++sweet_irq_id(uint32_t iar)
++{
++    return iar & (sweet_gicc_base ? 0x3ffU : 0xffffffU);
++}
++
++void
++sweet_irq_eoi(uint32_t iar)
++{
++    if (sweet_gicc_base) {
++        __builtin_arm_dsb(DSB_SY);
++        *(volatile uint32_t *)(sweet_gicc_base + 0x10) = iar;
++    } else {
++        __builtin_arm_wsr64("ICC_EOIR1_EL1", iar);
++    }
++    __builtin_arm_isb(ISB_SY);
++}
++
++bool
++sweet_gicv2_active(void)
++{
++    return sweet_gicc_base != 0;
++}
++
++void
++sweet_gicv2_self_sgi(void)
++{
++    __builtin_arm_dsb(DSB_SY);
++    *(volatile uint32_t *)(gicd_base + 0xf00) =
++        (2U << 24) | SWEET_IPI_SGI;
++    __builtin_arm_isb(ISB_SY);
++}
++
++static void
++sweet_gicv2_init(void)
++{
++    volatile uint32_t *d = (volatile uint32_t *)gicd_base;
++    volatile uint32_t *c = (volatile uint32_t *)sweet_gicc_base;
++    uint32_t mask = (1U << sweet_vtimer_intid) |
++        (1U << SWEET_IPI_SGI);
++
++    /* Initial single-CPU QEMU configuration. */
++    d[0x180 / 4] = 1U << sweet_vtimer_intid;
++    d[0x280 / 4] = mask;
++
++    volatile uint8_t *priority =
++        (volatile uint8_t *)(gicd_base + 0x400);
++
++    priority[sweet_vtimer_intid] = 0x80;
++    priority[SWEET_IPI_SGI] = 0x80;
++
++    c[0x04 / 4] = 0xff;
++    c[0x08 / 4] = 0;
++    d[0x100 / 4] = mask;
++    d[0] |= 1U;
++    c[0] = 1U;
++
++    __builtin_arm_dsb(DSB_SY);
++    __builtin_arm_isb(ISB_SY);
++}
++#endif
++
+ 
+ static uint32_t
+ _gic_read32(vm_offset_t addr)
+@@ -133,6 +208,30 @@
+ 			panic("%s: cannot map GICD region", __func__);
+ 		}
+ 
++
++#if defined(SWEET)
++        void const *version_prop;
++        unsigned int version_size;
++
++        if (SecureDTGetProperty(entry, "gic-version",
++            &version_prop, &version_size) == kSuccess &&
++            version_size == sizeof(uint32_t) &&
++            *(const uint32_t *)version_prop == 2) {
++
++            sweet_gicc_base = ml_io_map(
++                soc_base_phys + gicr_base_prop,
++                gicr_size_prop);
++
++            if (!sweet_gicc_base) {
++                panic("SWEET: cannot map GICC");
++            }
++
++            sweet_gicv2_init();
++            kprintf("SWEET GICv2 initialized\n");
++            return;
++        }
++#endif
++
+ 		// Find GICR base address
+ 		gicr_base = ml_io_map(soc_base_phys + gicr_base_prop, gicr_size_prop);
+ 
+@@ -142,6 +241,14 @@
+ 
+ 		gicr_size = gicr_size_prop;
+ 	}
++
++
++#if defined(SWEET)
++    if (sweet_gicv2_active()) {
++        sweet_gicv2_init();
++        return;
++    }
++#endif
+ 
+ 	// Find the redistributor for this processor
+ 	vm_offset_t gicr_pe_base = find_gicr_pe_base();
+diff --git a/pexpert/pexpert/arm/protos.h b/pexpert/pexpert/arm/protos.h
+--- a/pexpert/pexpert/arm/protos.h
++++ b/pexpert/pexpert/arm/protos.h
+@@ -38,6 +38,11 @@
+ void pe_init_fiq(void);
+ #if defined(ARM64_BOARD_CONFIG_SWEET)
+ extern uint32_t sweet_vtimer_intid;
++uint32_t sweet_irq_ack(void);
++uint32_t sweet_irq_id(uint32_t iar);
++void sweet_irq_eoi(uint32_t iar);
++bool sweet_gicv2_active(void);
++void sweet_gicv2_self_sgi(void);
+ #endif
+ 
+ #ifdef PRIVATE
+diff --git a/osfmk/arm64/sleh.c b/osfmk/arm64/sleh.c
+--- a/osfmk/arm64/sleh.c
++++ b/osfmk/arm64/sleh.c
+@@ -1861,8 +1861,8 @@
+ 	 * sweet: TrustZone owns GIC Group 0, so the timer and IPIs that other
+ 	 * ARM64 targets take as FIQs arrive here as Group 1 IRQs.
+ 	 */
+-	uint64_t iar = __builtin_arm_rsr64("ICC_IAR1_EL1");
+-	uint32_t intid = (uint32_t)(iar & 0xFFFFFF);
++	uint32_t iar = sweet_irq_ack();
++	uint32_t intid = sweet_irq_id(iar);
+ 
+ 	if (intid >= 1020 && intid <= 1023) {
+ 		return; /* spurious */
+@@ -1873,11 +1873,11 @@
+ 		INTERRUPT_MASKED_DEBUG_START(rtclock_intr, DBG_INTR_TYPE_TIMER);
+ 		rtclock_intr(TRUE);
+ 		INTERRUPT_MASKED_DEBUG_END();
+-		__builtin_arm_wsr64("ICC_EOIR1_EL1", iar);
++		sweet_irq_eoi(iar);
+ 	} else if (intid < 16) {
+ 		sleh_interrupt_handler_prologue(state, DBG_INTR_TYPE_IPI);
+ 		/* Ack before handling so an IPI raised meanwhile is not lost */
+-		__builtin_arm_wsr64("ICC_EOIR1_EL1", iar);
++		sweet_irq_eoi(iar);
+ 		__builtin_arm_isb(ISB_SY);
+ 		cpu_signal_handler();
+ 	} else {
+@@ -1888,7 +1888,7 @@
+ 			    cdp->interrupt_nub,
+ 			    intid);
+ 		}
+-		__builtin_arm_wsr64("ICC_EOIR1_EL1", iar);
++		sweet_irq_eoi(iar);
+ 	}
+ 	__builtin_arm_isb(ISB_SY);
+ #else
+diff --git a/iokit/Kernel/arm/SweetCPU.cpp b/iokit/Kernel/arm/SweetCPU.cpp
+--- a/iokit/Kernel/arm/SweetCPU.cpp
++++ b/iokit/Kernel/arm/SweetCPU.cpp
+@@ -17,6 +17,8 @@
+ #include <kern/thread.h>
+ #include <mach/mach_time.h>
+ #include <pexpert/pexpert.h>
++extern "C" bool sweet_gicv2_active(void);
++extern "C" void sweet_gicv2_self_sgi(void);
+ 
+ extern "C" void sweet_secondary_entry(void);
+ extern "C" boolean_t sweet_cpu_signal_is_enabled(unsigned int cpu);
+@@ -209,6 +211,15 @@
+ void
+ SweetCPU::signalCPU(IOCPU *target)
+ {
++    if (sweet_gicv2_active()) {
++        if (target != this ||
++            cpu_number() != (int)getCPUNumber()) {
++            panic("SWEET GICv2: only self SGI supported");
++        }
++        sweet_gicv2_self_sgi();
++        return;
++    }
++
+ 	const ml_topology_info_t *topology = ml_get_topology_info();
+ 	unsigned int logical = target->getCPUNumber();
+ 	if (logical >= topology->num_cpus) {
